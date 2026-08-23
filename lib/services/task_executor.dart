@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:developer' as developer;
+
 import 'ai_service.dart';
 import 'screen_automation_service.dart';
 import 'app_launcher_service.dart';
@@ -9,12 +10,16 @@ import 'task_history_logger.dart';
 import 'shizuku_service.dart';
 import 'skill_memory_service.dart';
 import 'recovery_engine.dart';
+import 'memory_service.dart';
+import 'ui_state_monitor.dart';
 import '../models/saved_skill.dart';
 
-/// Executes multi-step UI automation tasks using LLM-guided screen reading.
+/// Executes Android automation tasks with a plan/execute/verify loop.
 ///
-/// Flow: User gives high-level goal → LLM reads screen → decides next action →
-/// executes → reads screen again → repeats until goal is complete.
+/// The previous implementation asked the LLM for exactly one action and then
+/// slept for 1-3 seconds before asking again. This version lets the LLM return
+/// a short batch of independent actions and uses accessibility-state changes
+/// instead of fixed sleeps wherever possible.
 class TaskExecutor {
   final AiService _aiService;
   final ScreenAutomationService _screenService;
@@ -23,11 +28,10 @@ class TaskExecutor {
   final NotificationService _notificationService = NotificationService();
   final SkillMemoryService _skillMemory = SkillMemoryService();
   final RecoveryEngine _recoveryEngine = RecoveryEngine();
+  final MemoryService _memory = MemoryService.instance;
+  late final UiStateMonitor _uiState = UiStateMonitor(_screenService);
 
-  /// Callback to report progress messages to the UI
   final void Function(String message)? onProgress;
-
-  /// Set to true to cancel the running task
   bool _cancelled = false;
   Completer<void>? _cancelCompleter;
 
@@ -37,12 +41,11 @@ class TaskExecutor {
     required AppLauncherService appLauncher,
     required ShizukuService shizukuService,
     this.onProgress,
-  }) : _aiService = aiService,
-       _screenService = screenService,
-       _appLauncher = appLauncher,
-       _shizukuService = shizukuService;
+  })  : _aiService = aiService,
+        _screenService = screenService,
+        _appLauncher = appLauncher,
+        _shizukuService = shizukuService;
 
-  /// Cancel the currently running task — takes effect immediately
   void cancel() {
     _cancelled = true;
     if (_cancelCompleter != null && !_cancelCompleter!.isCompleted) {
@@ -51,621 +54,383 @@ class TaskExecutor {
   }
 
   static const String _taskSystemPrompt = '''
-You are a phone automation agent. You are given a TASK and the current SCREEN content.
-You must decide what single action to take next to accomplish the task.
+You are a fast Android automation agent.
+You receive a TASK, relevant MEMORY, and the current SCREEN text dump.
+Return ONLY JSON. Prefer a short sequence of safe actions that can be executed
+without another AI call. Stop the sequence at a point where the next screen
+must be inspected.
 
-Respond with ONLY a JSON object (no markdown, no code fences):
+Preferred format:
 {
-  "action": "action_name",
-  "params": {"key": "value"},
-  "reasoning": "why you chose this action",
-  "is_complete": false
+  "actions": [
+    {"action":"open_app","params":{"app_name":"Chrome"}},
+    {"action":"click_text","params":{"text":"Search"}},
+    {"action":"type_text","params":{"text":"cats"}},
+    {"action":"press_enter","params":{}}
+  ],
+  "is_complete": false,
+  "reasoning": "brief status"
 }
 
+A single action is also accepted with the old format:
+{"action":"click_text","params":{"text":"Search"},"is_complete":false}
+
 Available actions:
-- click_text: {"text": "exact text to click"} - Click an element by its visible text
-- click_at: {"x": 540, "y": 960} - Click at screen coordinates (use bounds from screen dump)
-- type_text: {"text": "hello", "field_hint": "optional hint"} - Type into the focused/first edit field
-- press_enter: {} - Press the Enter/Search key on the keyboard to submit a search/form
-- scroll: {"direction": "down"} - Scroll down/up on the current view
-- swipe: {"startX": 540, "startY": 2000, "endX": 540, "endY": 500} - Swipe from start to end coordinates (e.g. open app drawer, navigate carousels)
-- press_back: {} - Press the back button
-- press_home: {} - Press the home button
-- open_app: {"app_name": "WhatsApp"} - Open an app
-- wait: {} - Wait a moment for content to load
-- done: {} - Task is complete
+- click_text: {"text":"exact visible text"}
+- click_at: {"x":540,"y":960}
+- type_text: {"text":"hello","field_hint":"optional"}
+- press_enter: {}
+- scroll: {"direction":"down"}
+- swipe: {"startX":540,"startY":1800,"endX":540,"endY":600}
+- press_back: {}
+- press_home: {}
+- open_app: {"app_name":"WhatsApp"}
+- wait: {}
+- done: {}
 
 Rules:
-- You will receive a TEXT DUMP of the accessibility tree containing exact text strings and center coordinates.
-- ALWAYS use the text dump to decide your next action.
-- If you need to click something, prefer using `click_text`. If the element does not have text, use `click_at` with the coordinates provided in the text dump.
-- When typing in a search box, you MUST click it first, wait a step, and THEN type.
-- After typing a search query, use `press_enter` once. If the screen does not change, click the exact visible suggestion text. Do not repeat the same submit action more than twice.
-- Never scroll or swipe more than three times in a row. After three scrolls, choose the best visible result or take a different action instead of continuing to browse indefinitely.
-- Set is_complete=true ONLY when the task is fully done.
-- If you need to find something by scrolling, scroll and then check the screen again.
-- If you need to open an app (like Wikipedia, Spotify, etc.) and you cannot find it after a couple of scrolls, ASSUME it is not installed. Immediately open Chrome or Google to search for the info on the web instead.
-- If stuck after 3 attempts, set is_complete=true and explain in reasoning.
-- Keep reasoning very brief (1 sentence)
+- Use exact text and coordinates from the screen dump.
+- A plan may contain up to 5 actions. Do not include speculative actions.
+- Do not include an action that depends on a screen change unless it is an
+  obvious immediate continuation such as click → type → submit.
+- After typing a search/query, press_enter at most once in the same plan.
+- Never scroll/swipe more than three times consecutively.
+- Use done only when the task is actually complete.
+- Keep reasoning to one short sentence.
 ''';
 
-  /// Extract JSON safely even if wrapped in markdown or conversational text
   String _extractJson(String text) {
-    // 1. Try to find a markdown json code block
-    final codeBlockRegex = RegExp(r'```(?:json)?\s*(\{[\s\S]*?\})\s*```');
-    final match = codeBlockRegex.firstMatch(text);
-    if (match != null) {
-      return match.group(1)!;
-    }
-
-    // 2. Fallback: find the first { and the last }
-    final startIndex = text.indexOf('{');
-    final endIndex = text.lastIndexOf('}');
-    if (startIndex != -1 && endIndex != -1 && endIndex > startIndex) {
-      return text.substring(startIndex, endIndex + 1);
-    }
-
+    final codeBlock = RegExp(r'```(?:json)?\s*(\{[\s\S]*?\})\s*```')
+        .firstMatch(text);
+    if (codeBlock != null) return codeBlock.group(1)!;
+    final start = text.indexOf('{');
+    final end = text.lastIndexOf('}');
+    if (start >= 0 && end > start) return text.substring(start, end + 1);
     return text.trim();
   }
 
-  /// Execute a multi-step task with LLM guidance
-  Future<String> executeTask(String userGoal) async {
-    await ScreenAutomationService.logToNative(
-      "[TaskExecutor] executeTask() CALLED with goal: $userGoal",
-    );
-    _cancelled = false;
-
-    await ScreenAutomationService.logToNative(
-      "[TaskExecutor] Checking if accessibility service is running...",
-    );
-    final isRunning = await _screenService.isServiceRunning();
-    await ScreenAutomationService.logToNative(
-      "[TaskExecutor] Accessibility service isRunning = $isRunning",
-    );
-    if (!isRunning) {
-      await ScreenAutomationService.logToNative(
-        "[TaskExecutor] Accessibility service not running, returning early.",
-      );
-      return 'Accessibility service is not enabled. Go to Settings \u2192 Accessibility \u2192 PrivateAgent Screen Control and enable it.';
+  List<ActionStep> _parseActions(Map<String, dynamic> json) {
+    final raw = json['actions'];
+    if (raw is List) {
+      return raw
+          .whereType<Map>()
+          .map((item) => ActionStep.fromJson(Map<String, dynamic>.from(item)))
+          .take(5)
+          .toList();
     }
 
+    final action = json['action'] as String?;
+    if (action == null || action.isEmpty) return [];
+    return [
+      ActionStep(
+        action: action,
+        params: Map<String, dynamic>.from(json['params'] as Map? ?? {}),
+      ),
+    ];
+  }
+
+  Future<String> executeTask(String userGoal) async {
+    _cancelled = false;
+    final startedAt = DateTime.now();
     final results = <String>[];
-    results.add('Starting task: $userGoal');
+    final executedSteps = <ActionStep>[];
+    final actionNames = <String>[];
+    var totalTokens = 0;
+
+    if (!await _screenService.isServiceRunning()) {
+      return 'Accessibility service is not enabled. Go to Settings → Accessibility → PrivateAgent Screen Control and enable it.';
+    }
+
     _report('Starting task: $userGoal');
 
-    // Check skill memory first
+    // Fast path: replay a proven workflow without an LLM call.
     final savedSkill = await _skillMemory.findSkill(userGoal);
     if (savedSkill != null && savedSkill.isReliable) {
-      _report(
-        'Found saved skill! Replaying ${savedSkill.steps.length} steps...',
-      );
-      final replaySuccess = await _replaySkill(savedSkill, results);
-      if (replaySuccess) {
-        results.add('Task complete via skill memory.');
-        _report('Task complete (via skill memory).');
-        await _notificationService.showTaskCompleteNotification(
-          'Task Completed',
-          'Agent finished its goal using memory.',
+      _report('Using learned workflow (${savedSkill.steps.length} actions)...');
+      final ok = await _replaySkill(savedSkill, results, actionNames);
+      if (ok) {
+        final duration = DateTime.now().difference(startedAt).inMilliseconds;
+        await _memory.rememberEpisode(
+          goal: userGoal,
+          success: true,
+          actions: actionNames,
+          durationMs: duration,
+          packageName: await _screenService.getCurrentPackage(),
         );
-        await TaskHistoryLogger.logTask(
-          userGoal,
-          'Success',
-          0,
-          savedSkill.steps.length,
-          results,
-        );
-        await _screenService.showToast('Task Complete! (Memory)');
+        await _skillMemory.saveSkill(userGoal, savedSkill.steps,
+            executionMs: duration);
+        await _finish('Task completed from memory.', 'Task Completed');
         return 'Done.';
-      } else {
-        _report('Replay failed, falling back to AI...');
-        await _skillMemory.recordFailure(savedSkill.id);
       }
+      await _skillMemory.recordFailure(savedSkill.id, reason: 'Replay failed');
+      _report('Learned workflow failed; replanning with AI.');
     }
 
-    // Smart pre-launch shortcuts: execute common sequences without LLM
-    final shortcut = _getNavigationShortcut(userGoal);
-    String lastAction = '';
-    int sameActionCount = 0;
+    // Keep the agent out of its own chat UI before screen inspection.
+    if (await _screenService.getCurrentPackage() == 'com.orailnoor.privateagent') {
+      await _screenService.pressHome();
+      await Future.delayed(const Duration(milliseconds: 250));
+    }
+
+    String previousAction = '';
+    int repeatedPlans = 0;
     int consecutiveFailures = 0;
-    String lastFailedAction = '';
-    int totalTokens = 0;
-    final List<ActionStep> executedSteps = [];
+    String? lastFailure;
 
-    if (shortcut != null && shortcut.isNotEmpty) {
-      results.add('Using navigation shortcut: ${shortcut.length} steps');
-      _report('Using navigation shortcut...');
-      for (final step in shortcut) {
-        if (_cancelled) break;
-
-        bool success = false;
-        if (step.action == 'open_app') {
-          final appName = step.params['app_name'] as String? ?? '';
-          final res = await _appLauncher.openApp(appName);
-          success = res.startsWith('Opened');
-          await Future.delayed(const Duration(milliseconds: 3000));
-        } else if (step.action == 'click_text') {
-          final text = step.params['text'] as String? ?? '';
-          success = await _screenService.clickByText(text);
-          await Future.delayed(const Duration(milliseconds: 1500));
-        }
-
-        if (success) {
-          executedSteps.add(step);
-          lastAction = step.action;
-        } else {
-          break; // Fall back to AI if shortcut step fails
-        }
-      }
-    } else {
-      // If no shortcut is used, and we are currently inside the PrivateAgent app,
-      // press Home so the AI doesn't see its own chat bubbles and get confused by the task text.
-      final currentPkg = await _screenService.getCurrentPackage();
-      if (currentPkg == 'com.orailnoor.privateagent') {
-        _report('Moving to background...');
-        await _screenService.pressHome();
-        await Future.delayed(const Duration(milliseconds: 1500));
-      }
-    }
-
-    for (int step = 0; step < _aiService.maxSteps; step++) {
-      // Check for cancellation
-      if (_cancelled) {
-        results.add('Task cancelled by user.');
-        _report('Task cancelled.');
-        await _notificationService.showTaskCompleteNotification(
-          'Task Cancelled',
-          'Task was stopped by the user.',
-        );
-        await TaskHistoryLogger.logTask(
-          userGoal,
-          'Cancelled',
-          totalTokens,
-          step,
-          results,
-        );
-        await _screenService.showToast('Task Cancelled');
-        return 'Task cancelled.';
-      }
-
-      // Adaptive delay: give Android apps time to transition screens, load data, or open keyboards
-      int delay = 1200; // Default 1.2s delay for most actions
-      if (lastAction == 'open_app') {
-        delay = 3000; // Apps need ~3 seconds to fully cold-start and render
-      } else if (lastAction == 'type_text') {
-        delay =
-            2000; // Typing involves keyboards and often triggers heavy network requests (search)
-      } else if (lastAction == 'click_text' || lastAction == 'click_at') {
-        delay = 1500; // Clicking usually triggers a screen transition
-      } else if (lastAction == 'scroll') {
-        delay = 1000; // Scrolling is relatively fast
-      }
-      await Future.delayed(Duration(milliseconds: delay));
-
-      // 1. Read the current screen text
-      final screenContent = _aiService.useScreenCompression
+    for (var step = 0; step < _aiService.maxSteps && !_cancelled; step++) {
+      final screen = _aiService.useScreenCompression
           ? await _screenService.getCompressedScreenDescription(userGoal)
           : await _screenService.getScreenDescription();
-      developer.log(
-        '=== SCREEN DUMP (Step ${step + 1}) ===\n$screenContent',
-        name: 'PrivateAgent',
-      );
+      final memoryContext = await _memory.relevantContext(userGoal);
 
-      // Determine previous result string
-      final prevResultStr = step > 0 && results.isNotEmpty
-          ? '\nPREVIOUS ACTION RESULT: ${results.last}\n'
-          : '';
+      final prompt = '''TASK: $userGoal
 
-      // Build failure hint if agent is stuck in a loop
-      String failureHint = '';
-      if (consecutiveFailures >= 3) {
-        failureHint =
-            '\n\nWARNING: You have failed $consecutiveFailures times in a row with the same approach. You MUST try a completely different action. If open_app failed, try press_home and look for the app icon on the home screen instead. If click_text failed, use click_at with coordinates. Do NOT repeat the same failed action.';
-      }
+RELEVANT MEMORY:
+${memoryContext.isEmpty ? '(none)' : memoryContext}
 
-      // 2. Build the prompt (system prompt is sent separately via sendTaskMessage)
-      final prompt =
-          '''TASK: $userGoal
+CURRENT SCREEN:
+$screen
 
-CURRENT SCREEN TEXT DUMP:
-$screenContent$prevResultStr$failureHint
-Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. What is the next action?''';
+Previous action: ${previousAction.isEmpty ? '(none)' : previousAction}
+Failures: $consecutiveFailures${lastFailure == null ? '' : '\nLast failure: $lastFailure'}
+Return the next short action plan.''';
 
-      developer.log('=== AI PROMPT ===\n$prompt', name: 'PrivateAgent');
+      developer.log('=== AGENT PLAN PROMPT ===\n$prompt', name: 'PrivateAgent');
 
-      // 3. Get AI response — races against cancel signal so Stop works immediately
-      String response;
+      AiResponse response;
       try {
         _cancelCompleter = Completer<void>();
-        final aiFuture = _aiService.sendTaskMessage(_taskSystemPrompt, prompt);
-
-        // Race: whichever finishes first wins
         final result = await Future.any([
-          aiFuture.then((r) => r),
+          _aiService.sendTaskMessage(_taskSystemPrompt, prompt),
           _cancelCompleter!.future.then((_) => null),
         ]);
-
-        if (result == null || _cancelled) {
-          results.add('Task cancelled by user.');
-          _report('Task cancelled.');
-          await _notificationService.showTaskCompleteNotification(
-            'Task Cancelled',
-            'Task was stopped by the user.',
-          );
-          await TaskHistoryLogger.logTask(
-            userGoal,
-            'Cancelled',
-            totalTokens,
-            step,
-            results,
-          );
-          await _screenService.showToast('Task Cancelled');
-          return 'Task cancelled.';
-        }
-
-        final aiResponse = result as AiResponse;
-        response = aiResponse.content;
-        totalTokens += aiResponse.totalTokens;
-
-        developer.log(
-          '=== RAW AI RESPONSE ===\n$response',
-          name: 'PrivateAgent',
-        );
+        if (result == null || _cancelled) return 'Task cancelled.';
+        response = result as AiResponse;
+        totalTokens += response.totalTokens;
       } catch (e) {
-        if (_cancelled) {
-          results.add('Task cancelled by user.');
-          _report('Task cancelled.');
-          await _notificationService.showTaskCompleteNotification(
-            'Task Cancelled',
-            'Task was stopped by the user.',
-          );
-          await TaskHistoryLogger.logTask(
-            userGoal,
-            'Cancelled',
-            totalTokens,
-            step,
-            results,
-          );
-          await _screenService.showToast('Task Cancelled');
-          await Future.delayed(const Duration(seconds: 2));
-          return 'Task cancelled.';
-        }
-        results.add('AI error: $e');
-        _report('Error: $e');
-        await _notificationService.showTaskCompleteNotification(
-          'Task Error',
-          'AI encountered an error.',
+        await _memory.rememberEpisode(
+          goal: userGoal,
+          success: false,
+          actions: actionNames,
+          durationMs: DateTime.now().difference(startedAt).inMilliseconds,
+          failureReason: 'AI error: $e',
         );
-        await TaskHistoryLogger.logTask(
-          userGoal,
-          'Failed',
-          totalTokens,
-          step,
-          results,
-        );
-        await _screenService.showToast('AI Error: $e');
-        await Future.delayed(const Duration(seconds: 3));
         return 'I could not complete the task because the AI service failed.';
       }
 
-      // Check for cancellation after AI response
-      if (_cancelled) {
-        results.add('Task cancelled by user.');
-        _report('Task cancelled.');
-        await _notificationService.showTaskCompleteNotification(
-          'Task Cancelled',
-          'Task was stopped by the user.',
-        );
-        await TaskHistoryLogger.logTask(
-          userGoal,
-          'Cancelled',
-          totalTokens,
-          step,
-          results,
-        );
-        await _screenService.showToast('Task Cancelled');
-        await Future.delayed(const Duration(seconds: 2));
-        return 'Task cancelled.';
-      }
-
-      // 4. Parse the action (with one retry on failure)
-      Map<String, dynamic>? actionJson;
-      String? parsedJsonStr;
+      Map<String, dynamic> json;
       try {
-        String jsonStr = _extractJson(response);
-
-        actionJson = jsonDecode(jsonStr) as Map<String, dynamic>;
-        parsedJsonStr = jsonStr;
-      } catch (firstError) {
-        // First attempt failed — retry once
-        developer.log(
-          '=== JSON PARSE FAILED, RETRYING ===\nError: $firstError\nRaw: $response',
-          name: 'PrivateAgent',
+        json = Map<String, dynamic>.from(
+          jsonDecode(_extractJson(response.content)) as Map,
         );
-        _report('Retrying step ${step + 1}...\n(Failed to parse: $firstError)');
-        // Wait 2 seconds before retrying to prevent rate-limit spam
-        await Future.delayed(const Duration(seconds: 2));
+      } catch (e) {
+        // One fast format retry; no two-second artificial delay.
         try {
-          final retryResponse = await _aiService.sendTaskMessage(
+          final retry = await _aiService.sendTaskMessage(
             _taskSystemPrompt,
-            prompt,
+            '$prompt\nReturn valid JSON only.',
           );
-          totalTokens += retryResponse.totalTokens;
-          developer.log(
-            '=== RETRY AI RESPONSE ===\n${retryResponse.content}',
-            name: 'PrivateAgent',
+          totalTokens += retry.totalTokens;
+          json = Map<String, dynamic>.from(
+            jsonDecode(_extractJson(retry.content)) as Map,
           );
-
-          String jsonStr = _extractJson(retryResponse.content);
-          actionJson = jsonDecode(jsonStr) as Map<String, dynamic>;
-          parsedJsonStr = jsonStr;
-        } catch (e) {
-          results.add('Step ${step + 1}: Error after retry: $e');
-
-          String debugInfo = 'Error: $e';
-          _report('AI Error: $debugInfo\n\nRaw output:\n${response}');
-
-          await _notificationService.showTaskCompleteNotification(
-            'Task Error',
-            'AI formatting error.',
-          );
-          await TaskHistoryLogger.logTask(
-            userGoal,
-            'Failed',
-            totalTokens,
-            step,
-            results,
-          );
-          await _screenService.showToast('Agent Error: $e');
-          await Future.delayed(const Duration(seconds: 3));
-          return 'I could not understand the AI response. Please try again.';
+        } catch (_) {
+          return 'I could not understand the AI response.';
         }
       }
 
-      final action = actionJson['action'] as String? ?? 'done';
-      final params = actionJson['params'] as Map<String, dynamic>? ?? {};
-      final reasoning = actionJson['reasoning'] as String? ?? '';
-      final isComplete = actionJson['is_complete'] == true;
-
-      developer.log(
-        '=== PARSED ACTION ===\nAction: $action\nParams: $params\nReasoning: $reasoning\nIs Complete: $isComplete',
-        name: 'PrivateAgent',
-      );
-
-      _report('Step ${step + 1}: $reasoning');
-
-      sameActionCount = action == lastAction ? sameActionCount + 1 : 1;
-      final repeatLimit = action == 'press_enter'
-          ? 2
-          : (action == 'scroll' || action == 'swipe' ? 3 : 1000);
-      if (sameActionCount > repeatLimit) {
-        final blockedResult =
-            'Blocked repeated $action action. Use a different action on the visible screen.';
-        results.add(blockedResult);
-        _report(blockedResult);
-        consecutiveFailures = 3;
-        lastFailedAction = action;
-        lastAction = action;
+      final plan = _parseActions(json);
+      final complete = json['is_complete'] == true;
+      final reasoning = json['reasoning'] as String? ?? '';
+      if (plan.isEmpty) {
+        if (complete) return 'Done.';
+        consecutiveFailures++;
+        lastFailure = 'AI returned no executable action';
         continue;
       }
-      lastAction = action; // Track for adaptive delay
 
-      // 5. Execute the action
-      bool success = false;
-      String actionResult = '';
-
-      switch (action) {
-        case 'click_text':
-          final text = params['text'] as String? ?? '';
-          success = await _screenService.clickByText(text);
-          actionResult = success
-              ? 'Clicked "$text"'
-              : 'Could not find "$text" to click';
-          break;
-
-        case 'click_at':
-          final x = (params['x'] as num?)?.toDouble() ?? 0;
-          final y = (params['y'] as num?)?.toDouble() ?? 0;
-          success = await _screenService.clickAt(x, y);
-          actionResult = success ? 'Clicked at ($x, $y)' : 'Click failed';
-          break;
-
-        case 'type_text':
-          final text = params['text'] as String? ?? '';
-          final hint = params['field_hint'] as String?;
-          success = await _screenService.typeText(text, fieldHint: hint);
-          actionResult = success ? 'Typed "$text"' : 'Could not type text';
-          break;
-
-        case 'press_enter':
-          success = await _submitKeyboardAction();
-          actionResult = success
-              ? 'Submitted the focused search/form field'
-              : 'Could not submit the focused field';
-          break;
-
-        case 'swipe':
-          final startX = (params['startX'] as num?)?.toDouble() ?? 540;
-          final startY = (params['startY'] as num?)?.toDouble() ?? 2000;
-          final endX = (params['endX'] as num?)?.toDouble() ?? 540;
-          final endY = (params['endY'] as num?)?.toDouble() ?? 500;
-
-          success = await _performSwipe(startX, startY, endX, endY);
-          actionResult = 'Swiped from ($startX,$startY) to ($endX,$endY)';
-          break;
-
-        case 'scroll':
-          final direction = params['direction'] as String? ?? 'down';
-          success = await _performScroll(direction);
-          actionResult = success
-              ? 'Scrolled $direction'
-              : 'Could not scroll $direction';
-          break;
-
-        case 'press_back':
-          success = await _screenService.pressBack();
-          actionResult = 'Pressed back';
-          break;
-
-        case 'press_home':
-          success = await _screenService.pressHome();
-          actionResult = 'Pressed home';
-          break;
-
-        case 'open_app':
-          final appName = params['app_name'] as String? ?? '';
-          actionResult = await _appLauncher.openApp(appName);
-          success = actionResult.startsWith('Opened');
-          break;
-
-        case 'wait':
-          await Future.delayed(const Duration(seconds: 1));
-          actionResult = 'Waited';
-          success = true;
-          break;
-
-        case 'done':
-          results.add('Task complete: $reasoning');
-          _report('Task complete: $reasoning');
-          await _notificationService.showTaskCompleteNotification(
-            'Task Completed',
-            reasoning.trim().isEmpty ? 'Agent finished its goal.' : reasoning,
-          );
-          await _screenService.showToast('Task completed');
-          return reasoning.trim().isEmpty ? 'Done.' : reasoning.trim();
-
-        default:
-          actionResult = 'Unknown action: $action';
+      final planSignature = plan.map((s) => s.action).join('|');
+      repeatedPlans = planSignature == previousAction ? repeatedPlans + 1 : 0;
+      if (repeatedPlans >= 2) {
+        lastFailure = 'Repeated the same plan';
+        consecutiveFailures++;
+        if (consecutiveFailures >= 4) return 'I could not complete the task.';
+        continue;
       }
 
-      developer.log(
-        '=== NATIVE EXECUTION RESULT ===\n$actionResult',
-        name: 'PrivateAgent',
-      );
-
-      // Track consecutive failures to detect stuck loops
-      if (!success) {
-        if (action == lastFailedAction) {
-          consecutiveFailures++;
-        } else {
-          consecutiveFailures = 1;
-          lastFailedAction = action;
+      bool planOk = true;
+      for (final actionStep in plan) {
+        if (_cancelled) return 'Task cancelled.';
+        if (actionStep.action == 'done') {
+          await _memory.rememberEpisode(
+            goal: userGoal,
+            success: true,
+            actions: actionNames,
+            durationMs: DateTime.now().difference(startedAt).inMilliseconds,
+            packageName: await _screenService.getCurrentPackage(),
+          );
+          await _skillMemory.saveSkill(userGoal, executedSteps,
+              executionMs: DateTime.now().difference(startedAt).inMilliseconds);
+          await _finish(
+            reasoning.trim().isEmpty ? 'Task complete.' : reasoning.trim(),
+            'Task Completed',
+          );
+          return reasoning.trim().isEmpty ? 'Done.' : reasoning.trim();
         }
 
-        // If stuck for 5+ consecutive failures, give up on this task
-        if (consecutiveFailures >= 5) {
-          results.add(
-            'Agent is stuck. Stopping task after $consecutiveFailures consecutive failures.',
+        final before = await _uiState.fingerprint();
+        final result = await _executeAction(actionStep);
+        actionNames.add(actionStep.action);
+        results.add(result.message);
+
+        if (!result.success) {
+          planOk = false;
+          consecutiveFailures++;
+          lastFailure = result.message;
+          final recovery = await _recoveryEngine.diagnose(actionStep.action, screen);
+          _report('Recovering: ${recovery.description}');
+          await _applyRecovery(recovery.action, recovery.params);
+          break;
+        }
+
+        consecutiveFailures = 0;
+        lastFailure = null;
+        executedSteps.add(actionStep);
+        previousAction = planSignature;
+
+        // Event-driven wait. Most actions return immediately when Android has
+        // updated the accessibility tree; the timeout is only a safety net.
+        if (actionStep.action != 'wait') {
+          await _uiState.waitForChange(
+            before,
+            timeout: actionStep.action == 'open_app'
+                ? const Duration(milliseconds: 1800)
+                : const Duration(milliseconds: 900),
           );
-          _report('Agent stuck — stopping task.');
-          await _notificationService.showTaskCompleteNotification(
-            'Task Stuck',
-            'Agent could not complete the task after repeated failures.',
+        }
+      }
+
+      if (!planOk) {
+        if (consecutiveFailures >= 4) {
+          await _memory.rememberEpisode(
+            goal: userGoal,
+            success: false,
+            actions: actionNames,
+            durationMs: DateTime.now().difference(startedAt).inMilliseconds,
+            failureReason: lastFailure,
           );
-          await TaskHistoryLogger.logTask(
-            userGoal,
-            'Failed',
-            totalTokens,
-            step,
-            results,
-          );
-          await _screenService.showToast('Agent stuck. Task stopped.');
-          await Future.delayed(const Duration(seconds: 4));
           return 'I could not complete the task. Please try again.';
         }
-
-        final recovery = await _recoveryEngine.diagnose(action, screenContent);
-        _report('Recovering: ${recovery.description}');
-
-        if (recovery.action == 'wait') {
-          await Future.delayed(const Duration(seconds: 2));
-        } else if (recovery.action == 'press_back') {
-          await _screenService.pressBack();
-        } else if (recovery.action == 'scroll') {
-          final dir = recovery.params['direction'] ?? 'down';
-          if (dir == 'down') {
-            await _shizukuService.runCommand(
-              'input swipe 540 1800 540 600 600',
-            );
-          } else {
-            await _shizukuService.runCommand(
-              'input swipe 540 600 540 1800 600',
-            );
-          }
-        } else if (recovery.action == 'press_home') {
-          await _screenService.pressHome();
-        }
-
-        results.add('Recovery step: ${recovery.description}');
         continue;
-      } else {
-        consecutiveFailures = 0;
-        lastFailedAction = '';
-        executedSteps.add(ActionStep(action: action, params: params));
       }
 
-      results.add('Step ${step + 1}: $actionResult ($reasoning)');
-
-      // Provide progress feedback
-      if (!isComplete && (step + 1) % 3 == 0) {
-        await _screenService.showToast('Working... (Step ${step + 1})');
-      }
-
-      if (isComplete) {
-        results.add('Task complete.');
-        _report('Task complete.');
-        await _notificationService.showTaskCompleteNotification(
-          'Task Completed',
-          'Agent finished its goal.',
+      if (complete) {
+        await _memory.rememberEpisode(
+          goal: userGoal,
+          success: true,
+          actions: actionNames,
+          durationMs: DateTime.now().difference(startedAt).inMilliseconds,
+          packageName: await _screenService.getCurrentPackage(),
         );
-        await TaskHistoryLogger.logTask(
+        await _skillMemory.saveSkill(
           userGoal,
-          'Success',
-          totalTokens,
-          step,
-          results,
+          executedSteps,
+          appPackage: await _screenService.getCurrentPackage(),
+          executionMs: DateTime.now().difference(startedAt).inMilliseconds,
         );
-
-        // Save to skill memory
-        await _skillMemory.saveSkill(userGoal, executedSteps);
-
-        await _screenService.showToast('Task Complete!');
-        // Wait 4 seconds so the user can see the result before jumping back
-        await Future.delayed(const Duration(seconds: 4));
+        await _finish('Task complete.', 'Task Completed');
         return reasoning.trim().isEmpty ? 'Done.' : reasoning.trim();
+      }
+
+      if ((step + 1) % 4 == 0) {
+        await _screenService.showToast('Working...');
       }
     }
 
-    results.add(
-      'Reached maximum steps (${_aiService.maxSteps}). Task may be incomplete.',
+    await _memory.rememberEpisode(
+      goal: userGoal,
+      success: false,
+      actions: actionNames,
+      durationMs: DateTime.now().difference(startedAt).inMilliseconds,
+      failureReason: 'Maximum planning steps reached',
     );
-    _report('Reached maximum steps.');
-    await _notificationService.showTaskCompleteNotification(
-      'Task Stopped',
-      'Reached maximum steps (${_aiService.maxSteps}).',
-    );
-    await TaskHistoryLogger.logTask(
-      userGoal,
-      'Failed',
-      totalTokens,
-      _aiService.maxSteps,
-      results,
-    );
-    await _screenService.showToast('Reached maximum steps.');
-    await Future.delayed(const Duration(seconds: 4));
-
-    return 'I could not complete the task within the allowed steps.';
+    return _cancelled ? 'Task cancelled.' : 'I could not complete the task within the allowed steps.';
   }
 
-  void _report(String message) {
-    onProgress?.call(message);
+  Future<_ActionResult> _executeAction(ActionStep step) async {
+    final params = step.params;
+    try {
+      switch (step.action) {
+        case 'click_text':
+          final text = params['text'] as String? ?? '';
+          final ok = await _screenService.clickByText(text);
+          return _ActionResult(ok, ok ? 'Clicked "$text"' : 'Could not find "$text"');
+        case 'click_at':
+          final x = (params['x'] as num?)?.toDouble() ?? 0;
+          final y = (params['y'] as num?)?.toDouble() ?? 0;
+          final ok = await _screenService.clickAt(x, y);
+          return _ActionResult(ok, ok ? 'Clicked at ($x,$y)' : 'Click failed');
+        case 'type_text':
+          final text = params['text'] as String? ?? '';
+          final hint = params['field_hint'] as String?;
+          final ok = await _screenService.typeText(text, fieldHint: hint);
+          return _ActionResult(ok, ok ? 'Typed text' : 'Could not type text');
+        case 'press_enter':
+          final ok = await _submitKeyboardAction();
+          return _ActionResult(ok, ok ? 'Submitted field' : 'Could not submit field');
+        case 'scroll':
+          final direction = params['direction'] as String? ?? 'down';
+          final ok = await _performScroll(direction);
+          return _ActionResult(ok, ok ? 'Scrolled $direction' : 'Scroll failed');
+        case 'swipe':
+          final ok = await _performSwipe(
+            (params['startX'] as num?)?.toDouble() ?? 540,
+            (params['startY'] as num?)?.toDouble() ?? 1800,
+            (params['endX'] as num?)?.toDouble() ?? 540,
+            (params['endY'] as num?)?.toDouble() ?? 600,
+          );
+          return _ActionResult(ok, ok ? 'Swiped' : 'Swipe failed');
+        case 'press_back':
+          final ok = await _screenService.pressBack();
+          return _ActionResult(ok, 'Pressed back');
+        case 'press_home':
+          final ok = await _screenService.pressHome();
+          return _ActionResult(ok, 'Pressed home');
+        case 'open_app':
+          final app = params['app_name'] as String? ?? '';
+          final result = await _appLauncher.openApp(app);
+          return _ActionResult(result.startsWith('Opened'), result);
+        case 'wait':
+          await Future.delayed(const Duration(milliseconds: 300));
+          return const _ActionResult(true, 'Waited');
+        default:
+          return _ActionResult(false, 'Unknown action: ${step.action}');
+      }
+    } catch (e) {
+      return _ActionResult(false, 'Action ${step.action} failed: $e');
+    }
+  }
+
+  Future<void> _applyRecovery(String action, Map<String, dynamic> params) async {
+    switch (action) {
+      case 'wait':
+        await Future.delayed(const Duration(milliseconds: 500));
+        break;
+      case 'press_back':
+        await _screenService.pressBack();
+        break;
+      case 'press_home':
+        await _screenService.pressHome();
+        break;
+      case 'scroll':
+        await _performScroll(params['direction'] as String? ?? 'down');
+        break;
+    }
   }
 
   Future<bool> _submitKeyboardAction() async {
     if (await _screenService.pressEnter()) return true;
-
-    final shizukuAvailable = await _shizukuService.checkAvailability();
-    if (!shizukuAvailable) return false;
-
+    if (!await _shizukuService.checkAvailability()) return false;
     final result = await _shizukuService.runCommand('input keyevent 66');
     final normalized = result.toLowerCase();
     return !normalized.contains('not running') &&
@@ -675,25 +440,15 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
 
   Future<bool> _performScroll(String direction) async {
     if (await _screenService.scroll(direction)) return true;
-
-    final isDown = direction.toLowerCase() == 'down';
-    return _performSwipe(540, isDown ? 1800 : 600, 540, isDown ? 600 : 1800);
+    final down = direction.toLowerCase() == 'down';
+    return _performSwipe(540, down ? 1800 : 600, 540, down ? 600 : 1800);
   }
 
-  Future<bool> _performSwipe(
-    double startX,
-    double startY,
-    double endX,
-    double endY,
-  ) async {
+  Future<bool> _performSwipe(double startX, double startY, double endX, double endY) async {
     if (await _screenService.swipe(startX, startY, endX, endY)) return true;
-
-    final shizukuAvailable = await _shizukuService.checkAvailability();
-    if (!shizukuAvailable) return false;
-
+    if (!await _shizukuService.checkAvailability()) return false;
     final result = await _shizukuService.runCommand(
-      'input swipe ${startX.toInt()} ${startY.toInt()} '
-      '${endX.toInt()} ${endY.toInt()} 600',
+      'input swipe ${startX.toInt()} ${startY.toInt()} ${endX.toInt()} ${endY.toInt()} 350',
     );
     final normalized = result.toLowerCase();
     return !normalized.contains('not running') &&
@@ -701,180 +456,43 @@ Step ${step + 1}/${_aiService.maxSteps}. Look at the text dump and coordinates. 
         !normalized.startsWith('error');
   }
 
-  /// Replays a saved skill without using the LLM
-  Future<bool> _replaySkill(SavedSkill skill, List<String> results) async {
-    for (int i = 0; i < skill.steps.length; i++) {
+  Future<bool> _replaySkill(
+    SavedSkill skill,
+    List<String> results,
+    List<String> actionNames,
+  ) async {
+    for (var i = 0; i < skill.steps.length; i++) {
       if (_cancelled) return false;
-
       final step = skill.steps[i];
-      _report('Replaying step ${i + 1}/${skill.steps.length}: ${step.action}');
-
-      // Delay before executing each step
-      int delay = 1200;
-      if (step.action == 'open_app')
-        delay = 3000;
-      else if (step.action == 'type_text')
-        delay = 2000;
-      else if (step.action == 'click_text' || step.action == 'click_at')
-        delay = 1500;
-      else if (step.action == 'scroll')
-        delay = 1000;
-
-      await Future.delayed(Duration(milliseconds: delay));
-
-      bool success = false;
-      String actionResult = '';
-
-      switch (step.action) {
-        case 'click_text':
-          final text = step.params['text'] as String? ?? '';
-          success = await _screenService.clickByText(text);
-          actionResult = success
-              ? 'Clicked "$text"'
-              : 'Could not find "$text" to click';
-          break;
-        case 'click_at':
-          final x = (step.params['x'] as num?)?.toDouble() ?? 0;
-          final y = (step.params['y'] as num?)?.toDouble() ?? 0;
-          success = await _screenService.clickAt(x, y);
-          actionResult = success ? 'Clicked at ($x, $y)' : 'Click failed';
-          break;
-        case 'type_text':
-          final text = step.params['text'] as String? ?? '';
-          final hint = step.params['field_hint'] as String?;
-          success = await _screenService.typeText(text, fieldHint: hint);
-          actionResult = success ? 'Typed "$text"' : 'Could not type text';
-          break;
-        case 'press_enter':
-          success = await _submitKeyboardAction();
-          actionResult = success
-              ? 'Submitted the focused search/form field'
-              : 'Could not submit the focused field';
-          break;
-        case 'swipe':
-          final startX = (step.params['startX'] as num?)?.toDouble() ?? 540;
-          final startY = (step.params['startY'] as num?)?.toDouble() ?? 2000;
-          final endX = (step.params['endX'] as num?)?.toDouble() ?? 540;
-          final endY = (step.params['endY'] as num?)?.toDouble() ?? 500;
-          success = await _performSwipe(startX, startY, endX, endY);
-          actionResult = 'Swiped from ($startX,$startY) to ($endX,$endY)';
-          break;
-        case 'scroll':
-          final direction = step.params['direction'] as String? ?? 'down';
-          success = await _performScroll(direction);
-          actionResult = success
-              ? 'Scrolled $direction'
-              : 'Could not scroll $direction';
-          break;
-        case 'press_back':
-          success = await _screenService.pressBack();
-          actionResult = 'Pressed back';
-          break;
-        case 'press_home':
-          success = await _screenService.pressHome();
-          actionResult = 'Pressed home';
-          break;
-        case 'open_app':
-          final appName = step.params['app_name'] as String? ?? '';
-          actionResult = await _appLauncher.openApp(appName);
-          success = actionResult.startsWith('Opened');
-          break;
-        case 'wait':
-          await Future.delayed(const Duration(seconds: 1));
-          actionResult = 'Waited';
-          success = true;
-          break;
-        case 'done':
-          success = true;
-          actionResult = 'Done step reached';
-          break;
-        default:
-          success = false;
-          actionResult = 'Unknown action: ${step.action}';
-      }
-
-      results.add('Memory Replay Step ${i + 1}: $actionResult');
-      developer.log(
-        '=== MEMORY REPLAY RESULT ===\n$actionResult',
-        name: 'PrivateAgent',
-      );
-
-      if (!success) {
-        return false; // Break out of replay if a step fails
+      _report('Memory: ${i + 1}/${skill.steps.length} ${step.action}');
+      final before = await _uiState.fingerprint();
+      final result = await _executeAction(step);
+      results.add('Memory ${i + 1}: ${result.message}');
+      actionNames.add(step.action);
+      if (!result.success) return false;
+      if (step.action != 'wait') {
+        await _uiState.waitForChange(
+          before,
+          timeout: step.action == 'open_app'
+              ? const Duration(milliseconds: 1800)
+              : const Duration(milliseconds: 900),
+        );
       }
     }
-
-    return true; // All steps succeeded
+    return true;
   }
 
-  /// Returns predefined navigation steps for common tasks
-  List<ActionStep>? _getNavigationShortcut(String goal) {
-    final lower = goal.toLowerCase();
-
-    if (lower.contains('dark mode') || lower.contains('dark theme')) {
-      return [
-        ActionStep(action: 'open_app', params: {'app_name': 'Settings'}),
-        ActionStep(action: 'click_text', params: {'text': 'Display'}),
-      ];
-    }
-    if (lower.contains('wifi') || lower.contains('wi-fi')) {
-      return [
-        ActionStep(action: 'open_app', params: {'app_name': 'Settings'}),
-        ActionStep(
-          action: 'click_text',
-          params: {'text': 'Network & internet'},
-        ),
-      ];
-    }
-    if (lower.contains('bluetooth')) {
-      return [
-        ActionStep(action: 'open_app', params: {'app_name': 'Settings'}),
-        ActionStep(action: 'click_text', params: {'text': 'Connected devices'}),
-      ];
-    }
-
-    final appPatterns = <String, List<String>>{
-      'Settings': ['settings', 'brightness', 'display', 'notification'],
-      'Play Store': [
-        'play store',
-        'playstore',
-        'download',
-        'install app',
-        'google play',
-      ],
-      'YouTube': ['youtube'],
-      'WhatsApp': ['whatsapp'],
-      'Chrome': ['chrome', 'browse', 'search google'],
-      'Camera': ['camera', 'take a photo', 'take photo', 'take a picture'],
-      'Gallery': ['gallery', 'photos'],
-      'Messages': ['message', 'sms', 'text to'],
-      'Phone': ['call', 'dial'],
-      'Gmail': ['gmail', 'email'],
-      'Maps': ['maps', 'navigate to', 'directions'],
-      'Clock': ['alarm', 'timer', 'stopwatch'],
-      'Calculator': ['calculator', 'calculate', 'calc'],
-    };
-
-    for (final entry in appPatterns.entries) {
-      for (final keyword in entry.value) {
-        if (lower.contains(keyword)) {
-          return [
-            ActionStep(action: 'open_app', params: {'app_name': entry.key}),
-          ];
-        }
-      }
-    }
-
-    // Generic fallback for "open X"
-    final openMatch = RegExp(r'^open\s+([a-zA-Z0-9]+)').firstMatch(lower);
-    if (openMatch != null) {
-      String app = openMatch.group(1)!;
-      app = app[0].toUpperCase() + app.substring(1);
-      return [
-        ActionStep(action: 'open_app', params: {'app_name': app}),
-      ];
-    }
-
-    return null;
+  Future<void> _finish(String message, String title) async {
+    _report(message);
+    await _notificationService.showTaskCompleteNotification(title, message);
+    await _screenService.showToast(message);
   }
+
+  void _report(String message) => onProgress?.call(message);
+}
+
+class _ActionResult {
+  final bool success;
+  final String message;
+  const _ActionResult(this.success, this.message);
 }
