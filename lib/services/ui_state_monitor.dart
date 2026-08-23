@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:math' as math;
 
 import 'screen_automation_service.dart';
 
@@ -36,7 +35,6 @@ class UiStateMonitor {
   }
 
   /// Waits until the accessibility tree changes or timeout is reached.
-  /// Returns true when a new UI state is observed.
   Future<bool> waitForChange(
     String previousFingerprint, {
     Duration timeout = const Duration(seconds: 4),
