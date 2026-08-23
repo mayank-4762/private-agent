@@ -29,7 +29,7 @@ class TaskExecutor {
   final SkillMemoryService _skillMemory = SkillMemoryService();
   final RecoveryEngine _recoveryEngine = RecoveryEngine();
   final MemoryService _memory = MemoryService.instance;
-  late final UiStateMonitor _uiState = UiStateMonitor(_screenService);
+  late final UiStateMonitor _uiState;
 
   final void Function(String message)? onProgress;
   bool _cancelled = false;
@@ -44,7 +44,9 @@ class TaskExecutor {
   })  : _aiService = aiService,
         _screenService = screenService,
         _appLauncher = appLauncher,
-        _shizukuService = shizukuService;
+        _shizukuService = shizukuService {
+    _uiState = UiStateMonitor(_screenService);
+  }
 
   void cancel() {
     _cancelled = true;
@@ -135,7 +137,6 @@ Rules:
     final results = <String>[];
     final executedSteps = <ActionStep>[];
     final actionNames = <String>[];
-    var totalTokens = 0;
 
     if (!await _screenService.isServiceRunning()) {
       return 'Accessibility service is not enabled. Go to Settings → Accessibility → PrivateAgent Screen Control and enable it.';
@@ -143,7 +144,6 @@ Rules:
 
     _report('Starting task: $userGoal');
 
-    // Fast path: replay a proven workflow without an LLM call.
     final savedSkill = await _skillMemory.findSkill(userGoal);
     if (savedSkill != null && savedSkill.isReliable) {
       _report('Using learned workflow (${savedSkill.steps.length} actions)...');
@@ -166,7 +166,6 @@ Rules:
       _report('Learned workflow failed; replanning with AI.');
     }
 
-    // Keep the agent out of its own chat UI before screen inspection.
     if (await _screenService.getCurrentPackage() == 'com.orailnoor.privateagent') {
       await _screenService.pressHome();
       await Future.delayed(const Duration(milliseconds: 250));
@@ -206,7 +205,6 @@ Return the next short action plan.''';
         ]);
         if (result == null || _cancelled) return 'Task cancelled.';
         response = result as AiResponse;
-        totalTokens += response.totalTokens;
       } catch (e) {
         await _memory.rememberEpisode(
           goal: userGoal,
@@ -223,14 +221,12 @@ Return the next short action plan.''';
         json = Map<String, dynamic>.from(
           jsonDecode(_extractJson(response.content)) as Map,
         );
-      } catch (e) {
-        // One fast format retry; no two-second artificial delay.
+      } catch (_) {
         try {
           final retry = await _aiService.sendTaskMessage(
             _taskSystemPrompt,
             '$prompt\nReturn valid JSON only.',
           );
-          totalTokens += retry.totalTokens;
           json = Map<String, dynamic>.from(
             jsonDecode(_extractJson(retry.content)) as Map,
           );
@@ -298,8 +294,6 @@ Return the next short action plan.''';
         executedSteps.add(actionStep);
         previousAction = planSignature;
 
-        // Event-driven wait. Most actions return immediately when Android has
-        // updated the accessibility tree; the timeout is only a safety net.
         if (actionStep.action != 'wait') {
           await _uiState.waitForChange(
             before,
@@ -325,26 +319,25 @@ Return the next short action plan.''';
       }
 
       if (complete) {
+        final duration = DateTime.now().difference(startedAt).inMilliseconds;
         await _memory.rememberEpisode(
           goal: userGoal,
           success: true,
           actions: actionNames,
-          durationMs: DateTime.now().difference(startedAt).inMilliseconds,
+          durationMs: duration,
           packageName: await _screenService.getCurrentPackage(),
         );
         await _skillMemory.saveSkill(
           userGoal,
           executedSteps,
           appPackage: await _screenService.getCurrentPackage(),
-          executionMs: DateTime.now().difference(startedAt).inMilliseconds,
+          executionMs: duration,
         );
         await _finish('Task complete.', 'Task Completed');
         return reasoning.trim().isEmpty ? 'Done.' : reasoning.trim();
       }
 
-      if ((step + 1) % 4 == 0) {
-        await _screenService.showToast('Working...');
-      }
+      if ((step + 1) % 4 == 0) await _screenService.showToast('Working...');
     }
 
     await _memory.rememberEpisode(
@@ -456,11 +449,7 @@ Return the next short action plan.''';
         !normalized.startsWith('error');
   }
 
-  Future<bool> _replaySkill(
-    SavedSkill skill,
-    List<String> results,
-    List<String> actionNames,
-  ) async {
+  Future<bool> _replaySkill(SavedSkill skill, List<String> results, List<String> actionNames) async {
     for (var i = 0; i < skill.steps.length; i++) {
       if (_cancelled) return false;
       final step = skill.steps[i];
