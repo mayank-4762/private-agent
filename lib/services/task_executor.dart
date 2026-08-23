@@ -131,6 +131,10 @@ Rules:
     ];
   }
 
+  String _planSignature(List<ActionStep> plan) => plan
+      .map((step) => '${step.action}:${jsonEncode(step.params)}')
+      .join('|');
+
   Future<String> executeTask(String userGoal) async {
     _cancelled = false;
     final startedAt = DateTime.now();
@@ -171,7 +175,7 @@ Rules:
       await Future.delayed(const Duration(milliseconds: 250));
     }
 
-    String previousAction = '';
+    String previousPlan = '';
     int repeatedPlans = 0;
     int consecutiveFailures = 0;
     String? lastFailure;
@@ -190,7 +194,7 @@ ${memoryContext.isEmpty ? '(none)' : memoryContext}
 CURRENT SCREEN:
 $screen
 
-Previous action: ${previousAction.isEmpty ? '(none)' : previousAction}
+Previous plan: ${previousPlan.isEmpty ? '(none)' : previousPlan}
 Failures: $consecutiveFailures${lastFailure == null ? '' : '\nLast failure: $lastFailure'}
 Return the next short action plan.''';
 
@@ -245,8 +249,8 @@ Return the next short action plan.''';
         continue;
       }
 
-      final planSignature = plan.map((s) => s.action).join('|');
-      repeatedPlans = planSignature == previousAction ? repeatedPlans + 1 : 0;
+      final planSignature = _planSignature(plan);
+      repeatedPlans = planSignature == previousPlan ? repeatedPlans + 1 : 0;
       if (repeatedPlans >= 2) {
         lastFailure = 'Repeated the same plan';
         consecutiveFailures++;
@@ -292,17 +296,24 @@ Return the next short action plan.''';
         consecutiveFailures = 0;
         lastFailure = null;
         executedSteps.add(actionStep);
-        previousAction = planSignature;
 
         if (actionStep.action != 'wait') {
-          await _uiState.waitForChange(
+          final changed = await _uiState.waitForChange(
             before,
             timeout: actionStep.action == 'open_app'
-                ? const Duration(milliseconds: 1800)
-                : const Duration(milliseconds: 900),
+                ? const Duration(milliseconds: 1500)
+                : const Duration(milliseconds: 700),
           );
+          if (!changed) {
+            planOk = false;
+            lastFailure = 'UI did not change after ${actionStep.action}';
+            consecutiveFailures++;
+            break;
+          }
         }
       }
+
+      previousPlan = planSignature;
 
       if (!planOk) {
         if (consecutiveFailures >= 4) {
@@ -460,12 +471,13 @@ Return the next short action plan.''';
       actionNames.add(step.action);
       if (!result.success) return false;
       if (step.action != 'wait') {
-        await _uiState.waitForChange(
+        final changed = await _uiState.waitForChange(
           before,
           timeout: step.action == 'open_app'
-              ? const Duration(milliseconds: 1800)
-              : const Duration(milliseconds: 900),
+              ? const Duration(milliseconds: 1500)
+              : const Duration(milliseconds: 700),
         );
+        if (!changed) return false;
       }
     }
     return true;
