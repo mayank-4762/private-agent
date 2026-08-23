@@ -30,6 +30,13 @@ class SavedSkill {
   DateTime lastUsed;
   final List<ActionStep> steps;
 
+  /// Optional metadata added for newer memory records. These fields are
+  /// deliberately backward compatible with the original JSONL format.
+  String? appPackage;
+  double confidence;
+  int totalExecutionMs;
+  String? lastFailureReason;
+
   SavedSkill({
     required this.id,
     required this.task,
@@ -38,19 +45,44 @@ class SavedSkill {
     this.failCount = 0,
     required this.lastUsed,
     required this.steps,
+    this.appPackage,
+    this.confidence = 0.0,
+    this.totalExecutionMs = 0,
+    this.lastFailureReason,
   });
 
-  bool get isReliable => successCount >= 1 && (failCount / (successCount + failCount)) < 0.3;
+  bool get isReliable {
+    final attempts = successCount + failCount;
+    if (successCount < 1) return false;
+    final failureRate = attempts == 0 ? 1.0 : failCount / attempts;
+    return failureRate < 0.30 && confidence >= 0.55;
+  }
+
+  double get successRate {
+    final attempts = successCount + failCount;
+    return attempts == 0 ? 0.0 : successCount / attempts;
+  }
 
   factory SavedSkill.fromJson(Map<String, dynamic> json) {
+    final success = json['success_count'] as int? ?? 0;
+    final failures = json['fail_count'] as int? ?? 0;
+    final attempts = success + failures;
+    final persistedConfidence = (json['confidence'] as num?)?.toDouble();
+
     return SavedSkill(
-      id: json['id'] as String,
-      task: json['task'] as String,
+      id: json['id'] as String? ?? DateTime.now().millisecondsSinceEpoch.toString(),
+      task: json['task'] as String? ?? '',
       taskKeywords: List<String>.from(json['task_keywords'] ?? []),
-      successCount: json['success_count'] as int? ?? 0,
-      failCount: json['fail_count'] as int? ?? 0,
-      lastUsed: DateTime.parse(json['last_used'] as String),
-      steps: (json['steps'] as List).map((s) => ActionStep.fromJson(s as Map<String, dynamic>)).toList(),
+      successCount: success,
+      failCount: failures,
+      lastUsed: DateTime.tryParse(json['last_used'] as String? ?? '') ?? DateTime.now(),
+      steps: (json['steps'] as List? ?? const [])
+          .map((s) => ActionStep.fromJson(Map<String, dynamic>.from(s as Map)))
+          .toList(),
+      appPackage: json['app_package'] as String?,
+      confidence: persistedConfidence ?? (attempts == 0 ? 0.0 : success / attempts),
+      totalExecutionMs: json['total_execution_ms'] as int? ?? 0,
+      lastFailureReason: json['last_failure_reason'] as String?,
     );
   }
 
@@ -63,6 +95,10 @@ class SavedSkill {
       'fail_count': failCount,
       'last_used': lastUsed.toIso8601String(),
       'steps': steps.map((s) => s.toJson()).toList(),
+      'app_package': appPackage,
+      'confidence': confidence,
+      'total_execution_ms': totalExecutionMs,
+      'last_failure_reason': lastFailureReason,
     };
   }
 }
