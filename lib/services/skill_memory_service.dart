@@ -1,6 +1,9 @@
 import 'dart:convert';
+import 'dart:developer' as developer;
 import 'dart:io';
+
 import 'package:path_provider/path_provider.dart';
+
 import '../models/saved_skill.dart';
 
 /// Persistent local memory for successful device workflows.
@@ -32,8 +35,13 @@ class SkillMemoryService {
               ))
           .toList();
       _isLoaded = true;
-    } catch (e) {
-      print('Failed to load skills: $e');
+    } catch (e, stackTrace) {
+      developer.log(
+        'Failed to load skills: $e',
+        name: 'SkillMemoryService',
+        error: e,
+        stackTrace: stackTrace,
+      );
       _skills = [];
       _isLoaded = true;
     }
@@ -44,8 +52,13 @@ class SkillMemoryService {
       final file = await _localFile;
       final lines = _skills.map((s) => jsonEncode(s.toJson())).join('\n');
       await file.writeAsString(lines + (lines.isNotEmpty ? '\n' : ''));
-    } catch (e) {
-      print('Failed to save skills: $e');
+    } catch (e, stackTrace) {
+      developer.log(
+        'Failed to save skills: $e',
+        name: 'SkillMemoryService',
+        error: e,
+        stackTrace: stackTrace,
+      );
     }
   }
 
@@ -62,7 +75,6 @@ class SkillMemoryService {
         .split(RegExp(r'\s+'))
         .where((w) => w.isNotEmpty && !stopWords.contains(w));
 
-    // Keep order but remove duplicates. This makes matching deterministic.
     return words.toSet().toList();
   }
 
@@ -75,8 +87,6 @@ class SkillMemoryService {
     return union == 0 ? 0.0 : intersection / union;
   }
 
-  /// Adds a containment score so short requests such as "open youtube" can
-  /// still match a longer learned task such as "open youtube and search cats".
   double _containmentSimilarity(List<String> query, List<String> skill) {
     if (query.isEmpty || skill.isEmpty) return 0.0;
     final q = query.toSet();
@@ -84,8 +94,6 @@ class SkillMemoryService {
     return q.intersection(s).length / q.length;
   }
 
-  /// Small recency bonus prevents an equally relevant old skill from winning
-  /// forever while keeping lexical similarity as the primary signal.
   double _recencyBonus(DateTime lastUsed) {
     final ageDays = DateTime.now().difference(lastUsed).inDays;
     if (ageDays <= 1) return 0.08;
@@ -107,8 +115,6 @@ class SkillMemoryService {
       final containment = _containmentSimilarity(queryKeywords, skill.taskKeywords);
       final reliability = skill.successRate;
 
-      // Weight exact lexical overlap most heavily, then whether all important
-      // query words occur in the learned workflow, then reliability/recency.
       final score = (jaccard * 0.55) +
           (containment * 0.25) +
           (reliability * 0.15) +
@@ -120,10 +126,8 @@ class SkillMemoryService {
       }
     }
 
-    // A skill is only auto-replayed when the user's important words are well
-    // represented. This avoids dangerous false-positive replays.
     if (bestMatch != null && highestScore >= 0.62) {
-      bestMatch.confidence = highestScore.clamp(0.0, 1.0);
+      bestMatch.confidence = highestScore.clamp(0.0, 1.0).toDouble();
       return bestMatch;
     }
     return null;
@@ -157,8 +161,6 @@ class SkillMemoryService {
       existing.confidence = existing.successRate;
       existing.totalExecutionMs += executionMs;
 
-      // Prefer the shorter successful workflow. It is generally faster and
-      // contains fewer opportunities for replay failure.
       if (steps.length < existing.steps.length) {
         existing.steps
           ..clear()
